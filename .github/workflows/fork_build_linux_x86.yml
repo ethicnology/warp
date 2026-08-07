@@ -1,0 +1,95 @@
+# ======================================================================================
+# Workflow: Fork Build (Linux x86_64)
+# ======================================================================================
+# Personal build workflow for a fork. NOT intended to be merged upstream.
+#
+# Produces an unsigned AppImage + .deb of the `oss` release channel for
+# x86_64 Linux, and uploads them as a workflow artifact.
+#
+# Differences from upstream's `release_linux_x86` job in create_release.yml:
+#   - Runs on GitHub-hosted `ubuntu-latest` instead of `namespace-profile-ubuntu-20-04`.
+#   - Uses the `oss` channel, which drops Sentry/crash_reporting (script/linux/bundle).
+#   - No channel config, PGP signing, Sentry upload, GCS upload, or Arch package.
+#     All of those need secrets a fork does not have.
+#
+# Trigger: push any branch named `build/**`, or run it manually from the
+# Actions tab (workflow_dispatch is only listed if this file is also present
+# on the fork's default branch).
+# ======================================================================================
+
+name: Fork Build (Linux x86_64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'build/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build_linux_x86:
+    name: Build Warp OSS AppImage (Linux x86_64)
+    runs-on: ubuntu-latest
+    # GitHub's hard ceiling for a job is 6 hours. Upstream allows 90 minutes on a
+    # 16-core runner; ubuntu-latest has 4 cores, so leave the full budget.
+    timeout-minutes: 360
+    env:
+      # Extract AppImages instead of mounting them with FUSE, which is not
+      # available on GitHub runners.
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      # Cache the generated settings schema so prepare_bundled_resources only
+      # compiles and runs the generator once per job instead of per-package.
+      SETTINGS_SCHEMA_CACHE: ${{ github.workspace }}/.settings_schema_cache.json
+      CARGO_NET_RETRY: "3"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      # ubuntu-latest ships ~25 GB free on /. A release-lto build of the whole
+      # workspace plus the bundling staging directories can exceed that, so
+      # reclaim the preinstalled toolchains we do not use (~30 GB).
+      - name: Free up disk space
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /usr/local/lib/node_modules \
+            /usr/share/swift
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+
+      # Installs Linux build deps, Rust, protoc, node, and cargo-release deps.
+      # The private warp-channel-config step inside is a no-op outside
+      # warpdotdev/warp-internal, and install_channel_config fails gracefully.
+      - uses: ./.github/actions/prepare_environment
+        with:
+          target_os: linux
+          is_self_hosted: false
+          install_release_deps: true
+
+      - name: Install linuxdeploy
+        run: script/linux/install_linuxdeploy
+
+      - name: Bundle AppImage and deb (oss channel)
+        id: bundle_app
+        run: script/bundle --channel oss --packages appimage,deb
+        env:
+          # Avoids GitHub API rate limiting while fetching build-time downloads.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report disk usage
+        if: always()
+        run: df -h /
+
+      - name: Upload packages as workflow artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: warp-oss-linux-x86_64
+          path: ${{ steps.bundle_app.outputs.packages_dir }}
+          if-no-files-found: error
