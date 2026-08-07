@@ -76,10 +76,21 @@ jobs:
       - name: Install linuxdeploy
         run: script/linux/install_linuxdeploy
 
+      # script/linux/bundle_deb derives the .deb Version field from
+      # GIT_RELEASE_TAG (bundle_deb:87). Upstream gets it from the
+      # prepare_release job, which a fork does not run, and dpkg-deb rejects
+      # an empty Version. Synthesize a date-based tag in the same shape
+      # upstream uses ("v" prefix and "<word>_<n>" suffix are both stripped
+      # or rewritten by that sed).
+      - name: Compute release tag
+        id: tag
+        run: echo "value=v0.$(date -u +%Y.%m.%d.%H.%M).oss_01" >> "$GITHUB_OUTPUT"
+
       - name: Bundle AppImage and deb (oss channel)
         id: bundle_app
-        run: script/bundle --channel oss --packages appimage,deb
+        run: script/bundle --channel oss --packages appimage,deb --release-tag "$RELEASE_TAG"
         env:
+          RELEASE_TAG: ${{ steps.tag.outputs.value }}
           # Avoids GitHub API rate limiting while fetching build-time downloads.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -87,9 +98,12 @@ jobs:
         if: always()
         run: df -h /
 
+      # Always upload. The AppImage is produced before the .deb, so a late
+      # packaging failure must not discard a successful ~45 minute build.
       - name: Upload packages as workflow artifact
+        if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: warp-oss-linux-x86_64
-          path: ${{ steps.bundle_app.outputs.packages_dir }}
-          if-no-files-found: error
+          path: target/release-lto/bundle/linux
+          if-no-files-found: warn
